@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-from playwright.async_api import Error as PlaywrightError, async_playwright
+from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from ..browser.cache import DOWNLOAD_COOKIE_STATE_FILENAME, get_cookie_state_path, prepare_cookie_state, write_cookie_state
 from ..browser.environment import browser_candidates, browser_launch_options
@@ -362,6 +362,54 @@ class ManagedDownloadBrowser:
         if self._identity_text(title) != self._identity_text(paper.title):
             raise DownloadProblem("打开的详情页题名与目标论文不一致，未点击下载", "identity_mismatch")
 
+    def _is_download_page(self, url: str) -> bool:
+        address = urlsplit(url)
+        if address.scheme not in {"http", "https"} or not address.path.startswith(("/bar/download/", "/docgateway/")):
+            return False
+        if address.hostname == "bar.cnki.net":
+            return True
+        if not self.webvpn_url:
+            return False
+        portal = urlsplit(self.webvpn_url)
+        school = portal.hostname.split(".", 1)[1]
+        return address.hostname == "bar-cnki-net-443." + school and address.port == portal.port
+
+    async def _confirm_free_download(self, page, transport, existing_pages) -> bool:
+        button = page.locator('a,button,[role="button"],input[type="button"],input[type="submit"]').filter(
+            has_text=re.compile(r"^\s*免\s*费\s*下\s*载\s*$"), visible=True)
+        try:
+            if await button.count() != 1:
+                return False
+            # A direct download may start and close the popup while a loading overlay is visible.
+            await button.click(trial=True, timeout=500)
+            await self.control.check()
+            if transport.started or page.is_closed():
+                return False
+            if not await button.evaluate_all("""buttons => {
+                if (buttons.length !== 1) return false;
+                const el = buttons[0];
+                const link = el.closest('a[href]');
+                if (link && link.protocol !== 'javascript:' && link.origin !== location.origin) return false;
+                return el.checkVisibility({checkOpacity:true}) &&
+                    !el.closest(':disabled,[disabled],[aria-disabled="true"],.disabled,[inert]');
+            }"""):
+                return False
+        except PlaywrightError as error:
+            if page.is_closed() or transport.started or isinstance(error, PlaywrightTimeoutError):
+                return False
+            raise
+        orders = [p for p in self.context.pages if p not in existing_pages and self._is_download_page(p.url)]
+        if transport.started or orders != [page]:
+            return False
+        try:
+            await button.click(timeout=500, no_wait_after=True)
+        except PlaywrightError:
+            if not transport.started:
+                raise
+        if not transport.started:
+            self.report("phase", state="requested", message="已确认免费下载，正在等待文件")
+        return True
+
     async def download(self, paper, incoming, before_click):
         transport = DownloadTransport(self.context, incoming, self.control, self.report)
         await transport.start()
@@ -395,6 +443,7 @@ class ManagedDownloadBrowser:
                     raise DownloadProblem("论文页面未准备完成，请稍后重试", "page_not_ready", retryable=True)
                 await self.control.wait(0.25)
                 remaining -= 0.25
+            existing_pages = set(self.context.pages)
             if not transport.started:
                 await self.control.check()
                 await self._confirm_detail_title(page, paper)
@@ -407,6 +456,7 @@ class ManagedDownloadBrowser:
                 except PlaywrightError:
                     if not transport.started:
                         raise
+            free_confirmed = False
             remaining = self.settings.verify_wait_timeout_sec
             while not transport.started:
                 await self.control.check()
@@ -424,6 +474,9 @@ class ManagedDownloadBrowser:
                     if state["challenge"] or state["login"] or state["rate"]:
                         await self._manual(candidate, transport)
                         remaining = self.settings.verify_wait_timeout_sec
+                    elif (not free_confirmed and not transport.started and candidate not in existing_pages and state["complete"]
+                          and self._is_download_page(candidate.url) and await candidate.opener() is page):
+                        free_confirmed = await self._confirm_free_download(candidate, transport, existing_pages)
                 for _ in range(10):
                     if transport.started:
                         break
